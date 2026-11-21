@@ -25,6 +25,8 @@ export interface NanswapWalletRequest {
   destination?: string;
   amount?: string;
   ticker?: string;
+  id?: string;
+  count?: string;
 }
 
 export interface NanswapWalletResponse {
@@ -34,6 +36,21 @@ export interface NanswapWalletResponse {
   balance?: string;
   pending?: string;
   receivable?: string;
+}
+
+export interface AccountHistoryEntry {
+  type: 'send' | 'receive' | string;
+  account: string;
+  amount: string;
+  hash: string;
+  local_timestamp?: string;
+  height?: string;
+}
+
+export interface AccountHistoryResponse {
+  account?: string;
+  history?: AccountHistoryEntry[] | '';
+  error?: string;
 }
 
 export interface SignedHeaders {

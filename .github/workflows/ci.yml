@@ -28,3 +28,6 @@ jobs:
 
       - name: Run type check
         run: bun run type-check
+
+      - name: Run security unit tests
+        run: bun test test/security.test.ts

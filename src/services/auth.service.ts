@@ -1,13 +1,18 @@
-import crypto from 'node:crypto';
 import { tools } from 'nanocurrency-web';
 import { Op } from 'sequelize';
 import { v4 as uuidv4 } from 'uuid';
-import { LoginHistory, User } from '../config/database';
+import { LoginHistory, sequelize, User } from '../config/database';
 import type { CallbackRequest } from '../types/auth.types';
+import { canonicalizeNanoAddress, generateAuthToken, hashAuthToken } from '../utils/auth-token';
 import { logger } from '../utils/logger';
 import { create_account } from '../utils/nanswap_wallet';
 import { sendAuthenticatedEvent } from './sse.service';
 import { websocketService } from './websocket.service';
+
+// Unauthenticated login challenge expires quickly (5 minutes)
+const PRE_AUTH_TTL_MS = 5 * 60 * 1000;
+// Authenticated session lasts 7 days
+const AUTH_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function initiateSession(ipAddress: string): Promise<{
   sessionId: string;
@@ -18,16 +23,17 @@ export async function initiateSession(ipAddress: string): Promise<{
   const sessionId = uuidv4();
   const timestamp = Date.now();
   const message = `login to nanbet.io -${sessionId}-${timestamp}`;
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const expiresAt = new Date(timestamp + PRE_AUTH_TTL_MS);
 
   await LoginHistory.create({
     sessionId,
     message,
     userId: null,
     ipAddress,
-    validityHours: 7 * 24,
+    validityHours: 1,
     isAuthenticated: false,
     authToken: null,
+    authTokenHash: null,
     expiresAt,
     createdAt: new Date(),
   });
@@ -36,7 +42,7 @@ export async function initiateSession(ipAddress: string): Promise<{
     sessionId,
     message,
     expiresAt,
-    expiresIn: 7 * 24 * 60 * 60,
+    expiresIn: Math.floor(PRE_AUTH_TTL_MS / 1000),
   };
 }
 
@@ -52,7 +58,15 @@ export function verifySignature(data: CallbackRequest, expectedMessage: string):
       return false;
     }
 
-    if (!data.signature || data.signature.length !== 128) {
+    if (
+      !data.signature ||
+      typeof data.signature !== 'string' ||
+      !/^[0-9a-fA-F]{128}$/.test(data.signature)
+    ) {
+      return false;
+    }
+
+    if (!data.account || typeof data.account !== 'string' || !tools.validateAddress(data.account)) {
       return false;
     }
 
@@ -66,81 +80,155 @@ export function verifySignature(data: CallbackRequest, expectedMessage: string):
   }
 }
 
-function generateAuthToken(userId: string, address: string): string {
-  const payload = {
-    userId,
-    address,
-    timestamp: Date.now(),
-  };
-
-  const token = crypto
-    .createHash('sha256')
-    .update(JSON.stringify(payload) + (process.env.SECRET_KEY || 'default-secret'))
-    .digest('hex');
-
-  return token;
-}
-
 export async function processCallback(
   data: CallbackRequest
 ): Promise<{ success: boolean; userId?: string; sessionId?: string; message: string }> {
   try {
+    if (typeof data.message !== 'string') {
+      return { success: false, message: 'Invalid message format' };
+    }
+
     const messageMatch = data.message.match(/^Signed Message: (.+)$/);
     if (!messageMatch) {
       return { success: false, message: 'Invalid message format' };
     }
     const originalMessage = messageMatch[1];
 
-    const session = await LoginHistory.findOne({
-      where: {
-        message: originalMessage,
-        isAuthenticated: false,
-      },
-    });
-
-    if (!session) {
-      return { success: false, message: 'Session not found or already authenticated' };
+    // Canonicalize Nano address (normalize xrb_ -> nano_) so one keypair maps to one User
+    let canonicalAddress: string;
+    try {
+      canonicalAddress = canonicalizeNanoAddress(data.account);
+    } catch {
+      return { success: false, message: 'Invalid account address' };
     }
 
-    if (new Date() > session.expiresAt) {
-      return { success: false, message: 'Session expired' };
-    }
-
-    if (!verifySignature(data, session.message)) {
-      return { success: false, message: 'Invalid signature' };
-    }
-
-    let user = await User.findOne({ where: { address: data.account } });
-
-    if (!user) {
-      const depositAddress = await create_account();
-
-      user = await User.create({
-        address: data.account,
-        depositAddress: depositAddress,
-        createdAt: new Date(),
+    // Lock the challenge row and verify signature atomically to prevent concurrent replay
+    const preCheck = await sequelize.transaction(async (t) => {
+      const session = await LoginHistory.findOne({
+        where: {
+          message: originalMessage,
+          isAuthenticated: false,
+        },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
       });
 
-      await websocketService.addDepositAddress(depositAddress);
-      logger.info('New user created', { userId: user.id, address: user.address });
-    }
+      if (!session) {
+        return { error: 'Session not found or already authenticated' as const };
+      }
 
-    const authToken = generateAuthToken(user.id, user.address);
-    const tokenExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      if (new Date() > new Date(session.expiresAt)) {
+        return { error: 'Session expired' as const };
+      }
 
-    await session.update({
-      userId: user.id,
-      isAuthenticated: true,
-      authToken,
-      expiresAt: tokenExpiresAt,
+      if (!verifySignature(data, session.message)) {
+        return { error: 'Invalid signature' as const };
+      }
+
+      // Check existing user by canonical address (or legacy xrb_ variant if any)
+      const legacyXrbAddress = canonicalAddress.replace(/^nano_/, 'xrb_');
+      const existingUser = await User.findOne({
+        where: {
+          address: {
+            [Op.in]: [canonicalAddress, legacyXrbAddress],
+          },
+        },
+        transaction: t,
+      });
+
+      return { session, existingUser };
     });
 
-    sendAuthenticatedEvent(session.sessionId, user.address, authToken);
+    if ('error' in preCheck && preCheck.error) {
+      return { success: false, message: preCheck.error };
+    }
+
+    const user = preCheck.existingUser;
+    let newDepositAddress: string | null = null;
+
+    if (!user) {
+      newDepositAddress = await create_account();
+    }
+
+    const authToken = generateAuthToken();
+    const authTokenHash = hashAuthToken(authToken);
+    const tokenExpiresAt = new Date(Date.now() + AUTH_SESSION_TTL_MS);
+
+    const finalized = await sequelize.transaction(async (t) => {
+      const lockedSession = await LoginHistory.findOne({
+        where: {
+          id: preCheck.session.id,
+          isAuthenticated: false,
+        },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      if (!lockedSession) {
+        return { error: 'Session not found or already authenticated' as const };
+      }
+
+      if (new Date() > new Date(lockedSession.expiresAt)) {
+        return { error: 'Session expired' as const };
+      }
+
+      let resolvedUser = user;
+      if (!resolvedUser) {
+        const legacyXrbAddress = canonicalAddress.replace(/^nano_/, 'xrb_');
+        resolvedUser = await User.findOne({
+          where: {
+            address: {
+              [Op.in]: [canonicalAddress, legacyXrbAddress],
+            },
+          },
+          transaction: t,
+        });
+
+        if (!resolvedUser) {
+          resolvedUser = await User.create(
+            {
+              address: canonicalAddress,
+              depositAddress: newDepositAddress as string,
+              createdAt: new Date(),
+            },
+            { transaction: t }
+          );
+        }
+      }
+
+      await lockedSession.update(
+        {
+          userId: resolvedUser.id,
+          isAuthenticated: true,
+          validityHours: 7 * 24,
+          authToken: null,
+          authTokenHash,
+          expiresAt: tokenExpiresAt,
+        },
+        { transaction: t }
+      );
+
+      return { user: resolvedUser, sessionId: lockedSession.sessionId, createdNew: !user };
+    });
+
+    if ('error' in finalized && finalized.error) {
+      return { success: false, message: finalized.error };
+    }
+
+    if (finalized.createdNew && newDepositAddress) {
+      await websocketService.addDepositAddress(newDepositAddress);
+      logger.info('New user created', {
+        userId: finalized.user.id,
+        address: finalized.user.address,
+      });
+    }
+
+    sendAuthenticatedEvent(finalized.sessionId, finalized.user.address, authToken);
 
     return {
       success: true,
-      userId: user.id,
-      sessionId: session.sessionId,
+      userId: finalized.user.id,
+      sessionId: finalized.sessionId,
       message: 'Authentication successful',
     };
   } catch (error) {
@@ -165,7 +253,7 @@ export async function validateSession(sessionId: string): Promise<{
     return { valid: false, message: 'Session not found' };
   }
 
-  if (new Date() > session.expiresAt) {
+  if (new Date() > new Date(session.expiresAt)) {
     return { valid: false, message: 'Session expired' };
   }
 
@@ -173,14 +261,27 @@ export async function validateSession(sessionId: string): Promise<{
 }
 
 export async function cleanupExpiredSessions(): Promise<number> {
+  const now = new Date();
+  const expiredAuthCutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+
   const result = await LoginHistory.destroy({
     where: {
-      expiresAt: {
-        [Op.lt]: new Date(),
-      },
-      isAuthenticated: false,
+      [Op.or]: [
+        {
+          expiresAt: { [Op.lt]: now },
+          isAuthenticated: false,
+        },
+        {
+          expiresAt: { [Op.lt]: expiredAuthCutoff },
+          isAuthenticated: true,
+        },
+      ],
     },
   });
+
+  if (result > 0) {
+    logger.info('Cleaned up expired sessions', { count: result });
+  }
 
   return result;
 }

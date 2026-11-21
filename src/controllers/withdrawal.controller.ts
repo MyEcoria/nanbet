@@ -1,6 +1,7 @@
 import type { Response } from 'express';
 import type { AuthRequest } from '../middlewares/auth.middleware';
 import { withdrawalService } from '../services/withdrawal.service';
+import { parsePagination } from '../utils/currency';
 import { logger } from '../utils/logger';
 
 export async function createWithdrawal(req: AuthRequest, res: Response): Promise<void> {
@@ -13,9 +14,15 @@ export async function createWithdrawal(req: AuthRequest, res: Response): Promise
       return;
     }
 
-    const { currency, amount, destinationAddress } = req.body;
+    const { currency, amount, destinationAddress } = req.body ?? {};
 
-    if (!currency || !amount || !destinationAddress) {
+    if (
+      typeof currency !== 'string' ||
+      typeof destinationAddress !== 'string' ||
+      amount === undefined ||
+      amount === null ||
+      amount === ''
+    ) {
       res.status(400).json({
         success: false,
         message: 'Missing required fields: currency, amount, destinationAddress',
@@ -23,11 +30,21 @@ export async function createWithdrawal(req: AuthRequest, res: Response): Promise
       return;
     }
 
+    const parsedAmount = typeof amount === 'number' ? amount : Number(amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      res.status(400).json({
+        success: false,
+        message: 'Invalid withdrawal amount',
+        error: 'INVALID_AMOUNT',
+      });
+      return;
+    }
+
     const result = await withdrawalService.createWithdrawal({
       userId: req.user.id,
-      currency,
-      amount: parseFloat(amount),
-      destinationAddress,
+      currency: currency.trim().toUpperCase(),
+      amount: parsedAmount,
+      destinationAddress: destinationAddress.trim(),
     });
 
     if (result.success) {
@@ -69,9 +86,12 @@ export async function getWithdrawals(req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+    const { limit, offset } = parsePagination(req.query.limit, req.query.offset, {
+      defaultLimit: 20,
+      maxLimit: 100,
+    });
 
-    const withdrawals = await withdrawalService.getUserWithdrawals(req.user.id, limit);
+    const withdrawals = await withdrawalService.getUserWithdrawals(req.user.id, limit, offset);
 
     res.json({
       success: true,

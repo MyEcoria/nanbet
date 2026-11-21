@@ -1,7 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
+import { getAllowedHostnames } from '../config/cors';
 import { logger } from '../utils/logger';
 
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const TURNSTILE_TIMEOUT_MS = 5_000;
 
 interface TurnstileVerifyResponse {
   success: boolean;
@@ -14,12 +16,8 @@ interface TurnstileVerifyResponse {
  * Middleware: verifyTurnstile
  *
  * Expects the client to send a Cloudflare Turnstile token in the request body
- * as `cf_turnstile_response`. Verifies it against Cloudflare's Siteverify API.
- *
- * Required env var: CLOUDFLARE_TURNSTILE_SECRET_KEY
- *
- * Usage in route:
- *   router.post('/spin-wheel', verifyToken, verifyTurnstile, spinWheel);
+ * as `cf_turnstile_response`. Verifies it against Cloudflare's Siteverify API
+ * and validates the returned hostname.
  */
 export async function verifyTurnstile(
   req: Request,
@@ -49,12 +47,8 @@ export async function verifyTurnstile(
     return;
   }
 
-  // Forward the real client IP so Cloudflare can apply its own risk scoring
-  const clientIp =
-    req.ip ||
-    (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
-    req.socket.remoteAddress ||
-    '';
+  // Rely on Express req.ip (configured with bounded trust proxy) rather than raw headers
+  const clientIp = req.ip || req.socket.remoteAddress || '';
 
   try {
     const formData = new FormData();
@@ -65,6 +59,7 @@ export async function verifyTurnstile(
     const verifyRes = await fetch(TURNSTILE_VERIFY_URL, {
       method: 'POST',
       body: formData,
+      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
     });
 
     if (!verifyRes.ok) {
@@ -89,6 +84,23 @@ export async function verifyTurnstile(
         errorCodes: data['error-codes'],
       });
       return;
+    }
+
+    const allowedHostnames = getAllowedHostnames();
+    if (allowedHostnames.length > 0) {
+      const responseHostname = (data.hostname || '').toLowerCase();
+      if (!responseHostname || !allowedHostnames.includes(responseHostname)) {
+        logger.warn('Turnstile hostname mismatch', {
+          receivedHostname: data.hostname,
+          allowedHostnames,
+          ip: clientIp,
+        });
+        res.status(403).json({
+          success: false,
+          message: 'CAPTCHA verification failed (invalid hostname).',
+        });
+        return;
+      }
     }
 
     next();

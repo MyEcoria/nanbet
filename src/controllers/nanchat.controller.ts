@@ -1,20 +1,22 @@
 import type { Response } from 'express';
-import { User, LoginHistory } from '../config/database';
+import { LoginHistory, sequelize, User } from '../config/database';
 import type { AuthRequest } from '../middlewares/auth.middleware';
-import { addMemberToGroup, computeWheelResult, creditWheelPrize } from '../services/nanchat.service';
+import {
+  addMemberToGroup,
+  computeWheelResult,
+  creditWheelPrize,
+  getUserWagerVolumeUSD,
+  MIN_WHEEL_VOLUME_USD,
+} from '../services/nanchat.service';
 import { logger } from '../utils/logger';
 
 /**
  * POST /user/spin-wheel
  *
- * If the authenticated user is not yet in the NanChat group:
- *  1. Checks if the client IP has already spun the wheel 5 or more times.
- *  2. Adds them to the NanChat group.
- *  3. Computes a deterministic wheel prize based on account age, bet volume, and luck.
- *  4. Credits the prize to their balance.
- *  5. Marks the user as a NanChat group member and records the spin date.
- *
- * Returns an error if the user has already spun.
+ * Atomically claims the user's one-time wheel spin inside a SQL transaction
+ * with a row lock (preventing TOCTOU double-claims), enforces an anti-Sybil
+ * minimum wager volume and per-IP spin limit, verifies NanChat group addition
+ * before crediting, and uses server-side CSPRNG for the prize roll.
  */
 export async function spinWheel(req: AuthRequest, res: Response): Promise<void> {
   try {
@@ -25,67 +27,116 @@ export async function spinWheel(req: AuthRequest, res: Response): Promise<void> 
       return;
     }
 
-    // Already in group / already spun
-    if (user.nanchatGroupMember) {
-      res.status(400).json({
+    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
+
+    // Atomically lock user, verify eligibility, and claim the spin slot BEFORE external calls
+    const claimResult = await sequelize.transaction(async (t) => {
+      const lockedUser = await User.findByPk(user.id, {
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      if (!lockedUser) {
+        return { ok: false as const, status: 401, message: 'User not found' };
+      }
+
+      if (lockedUser.nanchatGroupMember) {
+        return {
+          ok: false as const,
+          status: 400,
+          message: 'You have already joined the NanChat group and spun the wheel.',
+        };
+      }
+
+      // Per-IP spin limit (5 accounts max per IP)
+      if (ipAddress !== 'unknown') {
+        const spunCount = await User.count({
+          distinct: true,
+          col: 'id',
+          where: {
+            nanchatGroupMember: true,
+          },
+          include: [
+            {
+              model: LoginHistory,
+              as: 'loginHistory',
+              where: {
+                ipAddress,
+              },
+              required: true,
+            },
+          ],
+          transaction: t,
+        });
+
+        if (spunCount >= 5) {
+          return {
+            ok: false as const,
+            status: 400,
+            message: 'Limit of 5 wheel spins per IP address has been reached.',
+          };
+        }
+      }
+
+      // Anti-Sybil eligibility: require minimum verified wager volume
+      const totalVolumeUSD = await getUserWagerVolumeUSD(lockedUser.id, t);
+      if (MIN_WHEEL_VOLUME_USD > 0 && totalVolumeUSD < MIN_WHEEL_VOLUME_USD) {
+        return {
+          ok: false as const,
+          status: 403,
+          message: `You must wager at least $${MIN_WHEEL_VOLUME_USD.toFixed(2)} before spinning the welcome wheel.`,
+        };
+      }
+
+      // Atomically claim the one-time spin slot
+      await lockedUser.update(
+        {
+          nanchatGroupMember: true,
+          wheelSpunAt: new Date(),
+        },
+        { transaction: t }
+      );
+
+      return { ok: true as const, lockedUser, totalVolumeUSD };
+    });
+
+    if (!claimResult.ok) {
+      res.status(claimResult.status).json({
         success: false,
-        message: 'You have already joined the NanChat group and spun the wheel.',
+        message: claimResult.message,
       });
       return;
     }
 
-    // IP Check: Limit to 5 spins per IP
-    const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
-    if (ipAddress !== 'unknown') {
-      const spunCount = await User.count({
-        distinct: true,
-        col: 'id',
-        where: {
-          nanchatGroupMember: true,
-        },
-        include: [
-          {
-            model: LoginHistory,
-            as: 'loginHistory',
-            where: {
-              ipAddress,
-            },
-            required: true,
-          },
-        ],
-      });
-
-      if (spunCount >= 5) {
-        res.status(400).json({
-          success: false,
-          message: 'Limit of 5 wheel spins per IP address has been reached.',
-        });
-        return;
-      }
-    }
-
-    // 1. Add to NanChat group
+    // 1. Add to NanChat group — must succeed before crediting any reward
     try {
-      await addMemberToGroup(user.address);
+      await addMemberToGroup(claimResult.lockedUser.address);
     } catch (nanchatError) {
-      logger.error('Failed to add user to NanChat group', {
+      logger.error('Failed to add user to NanChat group; rolling back wheel spin claim', {
         userId: user.id,
         error: nanchatError instanceof Error ? nanchatError.message : String(nanchatError),
       });
-      // Still continue with the wheel — don't block the user if NanChat API is unreachable
+
+      // Release the claim so the user can retry once NanChat is reachable
+      await User.update(
+        { nanchatGroupMember: false, wheelSpunAt: null },
+        { where: { id: user.id } }
+      ).catch((rollbackError) => {
+        logger.error('Failed to roll back wheel spin claim', { userId: user.id, rollbackError });
+      });
+
+      res.status(502).json({
+        success: false,
+        message: 'Could not add you to the NanChat group right now. Please try again later.',
+      });
+      return;
     }
 
-    // 2. Compute wheel result
-    const prize = await computeWheelResult(user);
+    // 2. Compute wheel result using server-side CSPRNG
+    const prize = await computeWheelResult(claimResult.lockedUser, claimResult.totalVolumeUSD);
 
-    // 3. Credit prize
-    await creditWheelPrize(user, prize);
-
-    // 4. Mark as member + record spin time
-    await user.update({
-      nanchatGroupMember: true,
-      wheelSpunAt: new Date(),
-    });
+    // 3. Credit prize atomically with row lock + Big.js
+    await creditWheelPrize(claimResult.lockedUser.id, prize);
 
     res.json({
       success: true,

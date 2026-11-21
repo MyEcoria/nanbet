@@ -6,11 +6,9 @@ services:
       MARIADB_DATABASE: ${DB_NAME}
       MARIADB_USER: ${DB_USER}
       MARIADB_PASSWORD: ${DB_PASSWORD}
-      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD must be set}
     volumes:
       - db_data:/var/lib/mysql
-    ports:
-      - "${DB_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
@@ -20,19 +18,17 @@ services:
   backend:
     build: .
     restart: unless-stopped
-    command: bun --watch src/app.ts
     env_file:
       - .env
     environment:
+      NODE_ENV: production
       DB_HOST: db
       DB_PORT: 3306
-    volumes:
-      - ./src:/app/src
     depends_on:
       db:
         condition: service_healthy
     ports:
-      - "${PORT:-3000}:3000"
+      - "127.0.0.1:${PORT:-3000}:3000"
     healthcheck:
       test: ["CMD", "bun", "--eval", "fetch('http://localhost:' + (process.env.PORT || 3000) + '/health').then(r => r.ok ? process.exit(0) : process.exit(1)).catch(() => process.exit(1))"]
       interval: 30s

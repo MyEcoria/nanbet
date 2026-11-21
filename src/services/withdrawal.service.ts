@@ -3,8 +3,24 @@ import { sequelize } from '../config/database';
 import wallets from '../config/wallets';
 import { User } from '../models/User.model';
 import { Withdrawal } from '../models/Withdrawal.model';
+import {
+  addBalance,
+  compareDecimal,
+  getBalanceField,
+  isSupportedCurrency,
+  subtractBalance,
+} from '../utils/balance';
+import {
+  extractAddressBody,
+  validateAndNormalizeAmount,
+  validateCryptoAddress,
+} from '../utils/currency';
 import { logger } from '../utils/logger';
-import { sendFeeless } from '../utils/nanswap_wallet';
+import {
+  DefiniteSendFailureError,
+  sendFeeless,
+  UncertainBroadcastError,
+} from '../utils/nanswap_wallet';
 
 const MINIMUM_WITHDRAWAL_AMOUNTS: Record<string, number> = {
   XNO: 0.000001,
@@ -32,17 +48,17 @@ interface WithdrawalResult {
 
 export class WithdrawalService {
   /**
-   * Validates the withdrawal address format
+   * Checks whether destinationAddress corresponds to any platform hot wallet
+   * (comparing the 60-char address body so cross-prefix matches are also blocked).
    */
-  private validateAddress(address: string, currency: string): boolean {
-    const walletConfig = wallets[currency];
-    if (!walletConfig) {
-      return false;
+  private isHotWalletAddress(address: string): boolean {
+    const targetBody = extractAddressBody(address);
+    for (const config of Object.values(wallets)) {
+      if (extractAddressBody(config.mainAccountHot) === targetBody) {
+        return true;
+      }
     }
-
-    const prefix = walletConfig.prefix;
-    const addressRegex = new RegExp(`^${prefix}_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$`);
-    return addressRegex.test(address);
+    return false;
   }
 
   /**
@@ -52,7 +68,7 @@ export class WithdrawalService {
     const { userId, currency, amount, destinationAddress } = request;
 
     try {
-      if (!wallets[currency]) {
+      if (!isSupportedCurrency(currency)) {
         return {
           success: false,
           message: 'Invalid currency',
@@ -60,7 +76,7 @@ export class WithdrawalService {
         };
       }
 
-      if (amount <= 0) {
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
         return {
           success: false,
           message: 'Invalid withdrawal amount',
@@ -68,8 +84,18 @@ export class WithdrawalService {
         };
       }
 
+      const amountValidation = validateAndNormalizeAmount(amount, currency);
+      if (!amountValidation.valid || !amountValidation.normalizedString) {
+        return {
+          success: false,
+          message: amountValidation.error || 'Invalid withdrawal amount',
+          error: 'INVALID_AMOUNT',
+        };
+      }
+
+      const normalizedAmountStr = amountValidation.normalizedString;
       const minAmount = MINIMUM_WITHDRAWAL_AMOUNTS[currency] || 0;
-      if (amount < minAmount) {
+      if (compareDecimal(normalizedAmountStr, minAmount) < 0) {
         return {
           success: false,
           message: `Minimum withdrawal amount is ${minAmount} ${currency}`,
@@ -77,13 +103,41 @@ export class WithdrawalService {
         };
       }
 
-      if (!this.validateAddress(destinationAddress, currency)) {
+      if (
+        typeof destinationAddress !== 'string' ||
+        !validateCryptoAddress(destinationAddress, currency)
+      ) {
         return {
           success: false,
           message: 'Invalid destination address',
           error: 'INVALID_ADDRESS',
         };
       }
+
+      // Reject withdrawals targeting our own hot wallet or any internal user deposit address
+      if (this.isHotWalletAddress(destinationAddress)) {
+        return {
+          success: false,
+          message: 'Cannot withdraw to a platform internal address',
+          error: 'INTERNAL_ADDRESS_FORBIDDEN',
+        };
+      }
+
+      const internalNanAddress = `nan_${extractAddressBody(destinationAddress)}`;
+      const matchingDepositUser = await User.findOne({
+        where: { depositAddress: internalNanAddress },
+        attributes: ['id'],
+      });
+
+      if (matchingDepositUser) {
+        return {
+          success: false,
+          message: 'Cannot withdraw to a platform deposit address',
+          error: 'INTERNAL_ADDRESS_FORBIDDEN',
+        };
+      }
+
+      const balanceField = getBalanceField(currency);
 
       const result = await sequelize.transaction(
         {
@@ -111,21 +165,20 @@ export class WithdrawalService {
             throw new Error('PENDING_WITHDRAWAL_EXISTS');
           }
 
-          const balanceField = `balance${currency}` as keyof User;
-          const currentBalance = parseFloat(String(user[balanceField] ?? 0));
+          const currentBalance = String(user[balanceField] ?? '0');
 
-          if (currentBalance < amount) {
+          if (compareDecimal(currentBalance, normalizedAmountStr) < 0) {
             throw new Error('INSUFFICIENT_BALANCE');
           }
 
-          const newBalance = currentBalance - amount;
+          const newBalance = subtractBalance(currentBalance, normalizedAmountStr);
           await user.update({ [balanceField]: newBalance }, { transaction: t });
 
           const withdrawal = await Withdrawal.create(
             {
               userId,
               currency,
-              amount,
+              amount: normalizedAmountStr,
               destinationAddress,
               status: 'pending',
             },
@@ -136,7 +189,7 @@ export class WithdrawalService {
             withdrawalId: withdrawal.id,
             userId,
             currency,
-            amount,
+            amount: normalizedAmountStr,
             previousBalance: currentBalance,
             newBalance,
           });
@@ -185,69 +238,140 @@ export class WithdrawalService {
   }
 
   /**
-   * Process the withdrawal by sending the transaction on the blockchain
+   * Process the withdrawal by sending the transaction on the blockchain.
+   * Never auto-refunds on uncertain broadcast errors (network/timeout/5xx) or
+   * post-broadcast DB update errors — marks as `manual_review` instead.
    */
   private async processWithdrawal(withdrawalId: string): Promise<void> {
+    // Atomically claim the pending withdrawal to prevent duplicate sends
+    const [affectedRows] = await Withdrawal.update(
+      { status: 'processing' },
+      { where: { id: withdrawalId, status: 'pending' } }
+    );
+
+    if (affectedRows === 0) {
+      logger.warn('Withdrawal not found or not in pending status', { withdrawalId });
+      return;
+    }
+
+    const withdrawal = await Withdrawal.findByPk(withdrawalId);
+    if (!withdrawal) {
+      logger.error('Withdrawal missing right after claiming', { withdrawalId });
+      return;
+    }
+
+    if (!isSupportedCurrency(withdrawal.currency)) {
+      await this.refundWithdrawal(
+        withdrawalId,
+        `Unknown wallet configuration for ${withdrawal.currency}`
+      );
+      return;
+    }
+
+    const walletConfig = wallets[withdrawal.currency];
+
+    let rawAmount: string;
     try {
-      const withdrawal = await Withdrawal.findByPk(withdrawalId);
+      rawAmount = walletConfig.converter.megaToRaw(String(withdrawal.amount));
+    } catch (conversionError) {
+      const reason =
+        conversionError instanceof Error ? conversionError.message : 'Amount conversion failed';
+      await this.refundWithdrawal(withdrawalId, reason);
+      return;
+    }
 
-      if (!withdrawal) {
-        logger.error('Withdrawal not found', { withdrawalId });
-        return;
-      }
-
-      if (withdrawal.status !== 'pending') {
-        logger.warn('Withdrawal is not in pending status', {
-          withdrawalId,
-          status: withdrawal.status,
-        });
-        return;
-      }
-
-      await withdrawal.update({ status: 'processing' });
-
-      const walletConfig = wallets[withdrawal.currency];
-      if (!walletConfig) {
-        throw new Error(`Unknown wallet configuration for ${withdrawal.currency}`);
-      }
-
-      const rawAmount = walletConfig.converter.megaToRaw(withdrawal.amount.toString());
-
-      const transactionHash = await sendFeeless(
+    let transactionHash: string;
+    try {
+      transactionHash = await sendFeeless(
         withdrawal.currency,
         walletConfig.mainAccountHot,
         withdrawal.destinationAddress,
-        rawAmount
+        rawAmount,
+        withdrawal.id
+      );
+    } catch (sendError) {
+      const reason = sendError instanceof Error ? sendError.message : 'Unknown send error';
+
+      if (sendError instanceof DefiniteSendFailureError) {
+        logger.warn('Definite pre-broadcast withdrawal failure, refunding user', {
+          withdrawalId,
+          reason,
+        });
+        await this.refundWithdrawal(withdrawalId, reason);
+        return;
+      }
+
+      // UncertainBroadcastError or any unexpected exception: funds may already be on-chain.
+      // NEVER auto-refund — flag for manual reconciliation using idempotency key `withdrawal.id`.
+      logger.error(
+        'Uncertain withdrawal broadcast state — flagging for manual_review (NO auto-refund)',
+        {
+          withdrawalId,
+          error: reason,
+          isUncertain: sendError instanceof UncertainBroadcastError,
+        }
       );
 
-      if (transactionHash) {
-        await withdrawal.update({
-          status: 'completed',
-          transactionHash,
-          processedAt: new Date(),
-        });
+      await this.markManualReview(withdrawalId, `Uncertain broadcast: ${reason}`);
+      return;
+    }
 
-        logger.info('Withdrawal processed successfully', {
+    // Transaction was broadcast on-chain! If updating DB fails, NEVER refund.
+    try {
+      await withdrawal.update({
+        status: 'completed',
+        transactionHash,
+        processedAt: new Date(),
+      });
+
+      logger.info('Withdrawal processed successfully', {
+        withdrawalId,
+        transactionHash,
+        currency: withdrawal.currency,
+        amount: withdrawal.amount,
+      });
+    } catch (dbError) {
+      logger.error(
+        'CRITICAL: Withdrawal broadcast succeeded on-chain but DB update failed (NO refund)',
+        {
           withdrawalId,
           transactionHash,
-          currency: withdrawal.currency,
-          amount: withdrawal.amount,
-        });
-      } else {
-        throw new Error('Failed to send transaction');
-      }
-    } catch (error) {
-      logger.error('Error processing withdrawal', { error, withdrawalId });
-
-      await this.refundWithdrawal(
+          error: dbError instanceof Error ? dbError.message : String(dbError),
+        }
+      );
+      await this.markManualReview(
         withdrawalId,
-        error instanceof Error ? error.message : 'Unknown error'
+        `Broadcast succeeded (tx: ${transactionHash}) but DB completion update failed`
       );
     }
   }
 
+  private async markManualReview(withdrawalId: string, reason: string): Promise<void> {
+    try {
+      await Withdrawal.update(
+        {
+          status: 'manual_review',
+          failureReason: reason,
+        },
+        {
+          where: {
+            id: withdrawalId,
+            status: ['pending', 'processing'],
+          },
+        }
+      );
+    } catch (error) {
+      logger.error('Failed to mark withdrawal as manual_review', {
+        withdrawalId,
+        reason,
+        error,
+      });
+    }
+  }
+
   /**
-   * Refund a failed withdrawal by crediting back the user's balance
+   * Refund a definitively failed withdrawal by crediting back the user's balance.
+   * Only allows transitioning from `pending` or `processing` -> `failed`.
    */
   private async refundWithdrawal(withdrawalId: string, failureReason: string): Promise<void> {
     try {
@@ -261,8 +385,11 @@ export class WithdrawalService {
           throw new Error('Withdrawal not found');
         }
 
-        if (withdrawal.status === 'completed') {
-          logger.warn('Cannot refund completed withdrawal', { withdrawalId });
+        if (withdrawal.status !== 'pending' && withdrawal.status !== 'processing') {
+          logger.warn('Cannot refund withdrawal in current status', {
+            withdrawalId,
+            status: withdrawal.status,
+          });
           return;
         }
 
@@ -284,9 +411,9 @@ export class WithdrawalService {
           throw new Error('User not found for refund');
         }
 
-        const balanceField = `balance${withdrawal.currency}` as keyof User;
-        const currentBalance = parseFloat(String(user[balanceField] ?? 0));
-        const newBalance = currentBalance + parseFloat(String(withdrawal.amount));
+        const balanceField = getBalanceField(withdrawal.currency);
+        const currentBalance = String(user[balanceField] ?? '0');
+        const newBalance = addBalance(currentBalance, String(withdrawal.amount));
 
         await user.update({ [balanceField]: newBalance }, { transaction: t });
 
@@ -307,12 +434,16 @@ export class WithdrawalService {
   /**
    * Get withdrawal history for a user
    */
-  async getUserWithdrawals(userId: string, limit = 20): Promise<Withdrawal[]> {
+  async getUserWithdrawals(userId: string, limit = 20, offset = 0): Promise<Withdrawal[]> {
     try {
+      const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
+      const safeOffset = Math.max(0, Math.floor(offset));
+
       const withdrawals = await Withdrawal.findAll({
         where: { userId },
         order: [['createdAt', 'DESC']],
-        limit,
+        limit: safeLimit,
+        offset: safeOffset,
       });
 
       return withdrawals;

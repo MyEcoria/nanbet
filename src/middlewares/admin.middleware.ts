@@ -1,11 +1,22 @@
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { logger } from '../utils/logger';
 
+/**
+ * Constant-time comparison of two secret strings using SHA-256 digests so
+ * neither string length nor prefix matches leak timing information.
+ */
+export function constantTimeCompare(provided: string, expected: string): boolean {
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
 export function verifyAdminKey(req: Request, res: Response, next: NextFunction): void {
   try {
-    const adminKey = req.headers['x-admin-key'] as string;
+    const rawAdminKey = req.headers['x-admin-key'];
 
-    if (!adminKey) {
+    if (typeof rawAdminKey !== 'string' || rawAdminKey.length === 0) {
       res.status(401).json({
         success: false,
         error: 'MISSING_ADMIN_KEY',
@@ -26,7 +37,7 @@ export function verifyAdminKey(req: Request, res: Response, next: NextFunction):
       return;
     }
 
-    if (adminKey !== expectedKey) {
+    if (!constantTimeCompare(rawAdminKey, expectedKey)) {
       logger.warn('[AdminMiddleware] Invalid admin key attempt', {
         ip: req.ip,
         userAgent: req.get('user-agent'),

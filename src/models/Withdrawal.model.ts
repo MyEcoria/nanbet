@@ -1,13 +1,18 @@
 import { DataTypes, Model, type Sequelize } from 'sequelize';
-import type { WithdrawalAttributes, WithdrawalCreationAttributes } from '../types/models.types';
+import type {
+  DecimalValue,
+  WithdrawalAttributes,
+  WithdrawalCreationAttributes,
+  WithdrawalStatus,
+} from '../types/models.types';
 
 export class Withdrawal extends Model<WithdrawalAttributes, WithdrawalCreationAttributes> {
   declare id: string;
   declare userId: string;
   declare currency: string;
-  declare amount: number;
+  declare amount: DecimalValue;
   declare destinationAddress: string;
-  declare status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
+  declare status: WithdrawalStatus;
   declare transactionHash: string | null;
   declare failureReason: string | null;
   declare createdAt: Date;
@@ -44,12 +49,19 @@ export const initWithdrawalModel = (sequelize: Sequelize): typeof Withdrawal => 
         comment: 'Withdrawal amount in the currency',
       },
       destinationAddress: {
-        type: DataTypes.STRING(65),
+        type: DataTypes.STRING(128),
         allowNull: false,
         comment: 'Destination crypto address for withdrawal',
       },
       status: {
-        type: DataTypes.ENUM('pending', 'processing', 'completed', 'failed', 'cancelled'),
+        type: DataTypes.ENUM(
+          'pending',
+          'processing',
+          'completed',
+          'failed',
+          'cancelled',
+          'manual_review'
+        ),
         allowNull: false,
         defaultValue: 'pending',
         comment: 'Status of the withdrawal',

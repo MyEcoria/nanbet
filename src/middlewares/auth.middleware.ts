@@ -1,10 +1,22 @@
 import type { NextFunction, Request, Response } from 'express';
 import { LoginHistory, User } from '../config/database';
+import { hashAuthToken } from '../utils/auth-token';
 import { logger } from '../utils/logger';
 
 export interface AuthRequest extends Request {
   user?: User;
   session?: LoginHistory;
+}
+
+export function extractBearerToken(authHeader: unknown): string | null {
+  if (typeof authHeader !== 'string') {
+    return null;
+  }
+  if (!authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  return token.length > 0 ? token : null;
 }
 
 export async function verifyToken(
@@ -13,7 +25,7 @@ export async function verifyToken(
   next: NextFunction
 ): Promise<void> {
   try {
-    const token = req.cookies?.token || req.headers.authorization?.replace('Bearer ', '');
+    const token = extractBearerToken(req.headers.authorization);
 
     if (!token) {
       res.status(401).json({
@@ -23,9 +35,11 @@ export async function verifyToken(
       return;
     }
 
+    const tokenHash = hashAuthToken(token);
+
     const session = await LoginHistory.findOne({
       where: {
-        authToken: token,
+        authTokenHash: tokenHash,
         isAuthenticated: true,
       },
       include: [
@@ -44,7 +58,7 @@ export async function verifyToken(
       return;
     }
 
-    if (new Date() > session.expiresAt) {
+    if (new Date() > new Date(session.expiresAt)) {
       res.status(401).json({
         success: false,
         message: 'Session expired',
@@ -52,7 +66,7 @@ export async function verifyToken(
       return;
     }
 
-    if (!session.userId) {
+    if (!session.userId || !session.user) {
       res.status(401).json({
         success: false,
         message: 'Invalid session',
@@ -60,17 +74,7 @@ export async function verifyToken(
       return;
     }
 
-    const user = await User.findByPk(session.userId);
-
-    if (!user) {
-      res.status(401).json({
-        success: false,
-        message: 'User not found',
-      });
-      return;
-    }
-
-    req.user = user;
+    req.user = session.user;
     req.session = session;
 
     next();

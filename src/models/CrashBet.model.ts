@@ -1,14 +1,18 @@
 import { DataTypes, Model, type Sequelize } from 'sequelize';
-import type { CrashBetAttributes, CrashBetCreationAttributes } from '../types/models.types';
+import type {
+  CrashBetAttributes,
+  CrashBetCreationAttributes,
+  DecimalValue,
+} from '../types/models.types';
 
 export class CrashBet extends Model<CrashBetAttributes, CrashBetCreationAttributes> {
   declare id: string;
   declare userId: string;
   declare gameId: string;
   declare currency: string;
-  declare betAmount: number;
+  declare betAmount: DecimalValue;
   declare cashOutAt: number | null;
-  declare profit: number;
+  declare profit: DecimalValue;
   declare status: 'pending' | 'playing' | 'cashed_out' | 'lost';
   declare createdAt: Date;
   declare cashOutTime: Date | null;

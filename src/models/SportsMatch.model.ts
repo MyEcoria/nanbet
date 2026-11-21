@@ -18,7 +18,7 @@ export class SportsMatch extends Model<SportsMatchAttributes, SportsMatchCreatio
   declare homeOdds: number;
   declare drawOdds: number | null;
   declare awayOdds: number;
-  declare liquidity: number;
+  declare liquidity: number | null;
   declare winningOutcome: 'home' | 'draw' | 'away' | null;
   declare resolvedAt: Date | null;
   declare lastSyncedAt: Date;
@@ -104,8 +104,8 @@ export const initSportsMatchModel = (sequelize: Sequelize): typeof SportsMatch =
       },
       liquidity: {
         type: DataTypes.DECIMAL(14, 2),
-        allowNull: false,
-        defaultValue: 0,
+        allowNull: true,
+        defaultValue: null,
       },
       winningOutcome: {
         type: DataTypes.ENUM('home', 'draw', 'away'),

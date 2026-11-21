@@ -1,0 +1,12 @@
+# Development override: docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+services:
+  db:
+    ports:
+      - "127.0.0.1:${DB_PORT:-3306}:3306"
+
+  backend:
+    command: bun --watch src/app.ts
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./src:/app/src

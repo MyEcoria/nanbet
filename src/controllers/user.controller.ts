@@ -41,7 +41,14 @@ export async function events(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    addClient(sessionId, res);
+    const addResult = addClient(sessionId, res);
+    if (!addResult.ok) {
+      res.status(addResult.status).json({
+        success: false,
+        message: addResult.message,
+      });
+      return;
+    }
   } catch (error) {
     logger.error('Error establishing SSE connection', { error });
     res.status(500).json({

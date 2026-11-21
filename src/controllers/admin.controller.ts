@@ -10,8 +10,11 @@ import type {
   ScheduleMaintenanceRequest,
 } from '../types/maintenance.types';
 import type { CryptoTicker } from '../types/wallet.types';
+import { parsePagination } from '../utils/currency';
 import { logger } from '../utils/logger';
 import { getAccountBalance } from '../utils/nanswap_wallet';
+
+const CHECK_ADDRESSES_BATCH_SIZE = 5;
 
 export async function getMaintenanceStatus(_req: Request, res: Response): Promise<void> {
   try {
@@ -37,7 +40,6 @@ export async function activateMaintenance(req: Request, res: Response): Promise<
 
     const status = await maintenanceService.activateMaintenance(estimatedDuration, message);
 
-    // Broadcast maintenance status to all connected clients via SSE
     broadcastMaintenanceStatus(status);
 
     res.json({
@@ -64,7 +66,6 @@ export async function deactivateMaintenance(req: Request, res: Response): Promis
   try {
     const status = await maintenanceService.deactivateMaintenance();
 
-    // Broadcast maintenance status to all connected clients via SSE
     broadcastMaintenanceStatus(status);
 
     res.json({
@@ -119,7 +120,11 @@ export async function scheduleMaintenance(req: Request, res: Response): Promise<
       return;
     }
 
-    if (estimatedDuration <= 0) {
+    if (
+      typeof estimatedDuration !== 'number' ||
+      !Number.isFinite(estimatedDuration) ||
+      estimatedDuration <= 0
+    ) {
       res.status(400).json({
         success: false,
         error: 'INVALID_DURATION',
@@ -134,7 +139,6 @@ export async function scheduleMaintenance(req: Request, res: Response): Promise<
       message
     );
 
-    // Broadcast maintenance status to all connected clients via SSE
     broadcastMaintenanceStatus(status);
 
     res.json({
@@ -162,7 +166,6 @@ export async function cancelScheduledMaintenance(req: Request, res: Response): P
   try {
     const status = await maintenanceService.cancelScheduledMaintenance();
 
-    // Broadcast maintenance status to all connected clients via SSE
     broadcastMaintenanceStatus(status);
 
     res.json({
@@ -194,15 +197,18 @@ function broadcastMaintenanceStatus(status: MaintenanceStatus): void {
 
 export async function getFailedWithdrawals(req: Request, res: Response): Promise<void> {
   try {
-    const { limit = 100, offset = 0 } = req.query;
+    const { limit, offset } = parsePagination(req.query.limit, req.query.offset, {
+      defaultLimit: 50,
+      maxLimit: 100,
+    });
 
     const { count, rows: withdrawals } = await Withdrawal.findAndCountAll({
       where: {
         status: 'failed',
       },
       order: [['createdAt', 'DESC']],
-      limit: Number(limit),
-      offset: Number(offset),
+      limit,
+      offset,
     });
 
     res.json({
@@ -210,13 +216,15 @@ export async function getFailedWithdrawals(req: Request, res: Response): Promise
       data: {
         withdrawals,
         total: count,
-        limit: Number(limit),
-        offset: Number(offset),
+        limit,
+        offset,
       },
     });
 
     logger.info('[AdminController] Retrieved failed withdrawals', {
       count,
+      limit,
+      offset,
       ip: req.ip,
     });
   } catch (error) {
@@ -229,18 +237,54 @@ export async function getFailedWithdrawals(req: Request, res: Response): Promise
   }
 }
 
-/**
- * Converts a generic nan_ address to a ticker-specific address
- */
+export async function getManualReviewWithdrawals(req: Request, res: Response): Promise<void> {
+  try {
+    const { limit, offset } = parsePagination(req.query.limit, req.query.offset, {
+      defaultLimit: 50,
+      maxLimit: 100,
+    });
+
+    const { count, rows: withdrawals } = await Withdrawal.findAndCountAll({
+      where: {
+        status: 'manual_review',
+      },
+      order: [['createdAt', 'DESC']],
+      limit,
+      offset,
+    });
+
+    res.json({
+      success: true,
+      data: {
+        withdrawals,
+        total: count,
+        limit,
+        offset,
+      },
+    });
+
+    logger.info('[AdminController] Retrieved manual review withdrawals', {
+      count,
+      limit,
+      offset,
+      ip: req.ip,
+    });
+  } catch (error) {
+    logger.error('[AdminController] Error getting manual review withdrawals', { error });
+    res.status(500).json({
+      success: false,
+      error: 'INTERNAL_ERROR',
+      message: 'Error getting manual review withdrawals',
+    });
+  }
+}
+
 function convertAddressToTicker(nanAddress: string, ticker: CryptoTicker): string {
   const addressBody = nanAddress.replace(/^nan_/, '');
   const prefix = walletsConfig[ticker].prefix;
   return `${prefix}_${addressBody}`;
 }
 
-/**
- * Checks if a deposit address has any balance for a specific ticker
- */
 async function checkDepositAddressForTicker(
   nanAddress: string,
   ticker: CryptoTicker
@@ -268,18 +312,27 @@ async function checkDepositAddressForTicker(
 }
 
 /**
- * Scans all deposit addresses and checks if any have a balance
- * Returns an error if any address has a non-zero balance
+ * Scans a paginated slice of deposit addresses with bounded concurrency
+ * to prevent self-DoS / HTTP timeouts as the user count grows.
  */
-export async function checkAllDepositAddresses(_req: Request, res: Response): Promise<void> {
+export async function checkAllDepositAddresses(req: Request, res: Response): Promise<void> {
   try {
-    logger.info('[AdminController] Starting scan of all deposit addresses...');
-
-    const users = await User.findAll({
-      attributes: ['id', 'depositAddress'],
+    const { limit, offset } = parsePagination(req.query.limit, req.query.offset, {
+      defaultLimit: 50,
+      maxLimit: 200,
     });
 
-    logger.info(`[AdminController] Scanning ${users.length} deposit addresses`);
+    logger.info('[AdminController] Starting paginated scan of deposit addresses', {
+      limit,
+      offset,
+    });
+
+    const { count: totalUsers, rows: users } = await User.findAndCountAll({
+      attributes: ['id', 'depositAddress'],
+      order: [['createdAt', 'ASC']],
+      limit,
+      offset,
+    });
 
     const tickers = Object.keys(walletsConfig) as CryptoTicker[];
     const addressesWithBalance: Array<{
@@ -290,17 +343,25 @@ export async function checkAllDepositAddresses(_req: Request, res: Response): Pr
       balance: string;
     }> = [];
 
-    // Check all addresses for all tickers
-    for (const user of users) {
-      for (const ticker of tickers) {
-        const result = await checkDepositAddressForTicker(user.depositAddress, ticker);
-        if (result) {
-          addressesWithBalance.push({
-            userId: user.id,
-            depositAddress: user.depositAddress,
-            ...result,
-          });
-        }
+    for (let i = 0; i < users.length; i += CHECK_ADDRESSES_BATCH_SIZE) {
+      const batch = users.slice(i, i + CHECK_ADDRESSES_BATCH_SIZE);
+      const batchResults = await Promise.all(
+        batch.map(async (user) => {
+          const tickerResults = await Promise.all(
+            tickers.map((ticker) => checkDepositAddressForTicker(user.depositAddress, ticker))
+          );
+          return tickerResults
+            .filter((r): r is NonNullable<typeof r> => r !== null)
+            .map((r) => ({
+              userId: user.id,
+              depositAddress: user.depositAddress,
+              ...r,
+            }));
+        })
+      );
+
+      for (const userEntries of batchResults) {
+        addressesWithBalance.push(...userEntries);
       }
     }
 
@@ -317,19 +378,28 @@ export async function checkAllDepositAddresses(_req: Request, res: Response): Pr
         data: {
           addressesWithBalance,
           totalAddressesScanned: users.length * tickers.length,
+          totalUsers,
+          limit,
+          offset,
         },
       });
       return;
     }
 
-    logger.info('[AdminController] All deposit addresses are empty');
+    logger.info('[AdminController] Scanned deposit addresses are empty', {
+      usersScanned: users.length,
+      totalUsers,
+    });
 
     res.json({
       success: true,
-      message: 'All deposit addresses are empty',
+      message: 'Scanned deposit addresses are empty',
       data: {
         totalAddressesScanned: users.length * tickers.length,
         addressesWithBalance: 0,
+        totalUsers,
+        limit,
+        offset,
       },
     });
   } catch (error) {

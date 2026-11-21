@@ -1,5 +1,6 @@
 import { Op } from 'sequelize';
 import { SportsMatch } from '../models/SportsMatch.model';
+import type { SportsOutcome } from '../types/sports.types';
 import { logger } from '../utils/logger';
 import { probabilityToOdds } from '../utils/odds';
 import { sportsService } from './sports.service';
@@ -7,10 +8,6 @@ import { polymarketOddsService } from './sports-odds.service';
 
 const GAMMA_API_URL = process.env.POLYMARKET_GAMMA_API_URL || 'https://gamma-api.polymarket.com';
 
-// Each sport is fetched from one or more Polymarket tags. Verified live against
-// the Gamma API: `soccer` covers league + World Cup fixtures, `tennis` covers
-// ATP/WTA/ITF matches, `basketball` covers NBA/NCAA/international, `baseball`
-// covers MLB/KBO. Override via env if a tag turns out to be wrong/renamed.
 const SPORTS_CONFIG: { sport: string; tagSlugs: string[] }[] = [
   {
     sport: 'football',
@@ -32,22 +29,55 @@ const SPORTS_CONFIG: { sport: string; tagSlugs: string[] }[] = [
 
 const MATCH_LIST_INTERVAL_MS = 60_000;
 const RESOLUTION_CHECK_INTERVAL_MS = 30_000;
-// A hung request (no response, no error) would otherwise stall the whole sync
-// loop forever - fetch() has no default timeout.
 const FETCH_TIMEOUT_MS = 15_000;
-// Matches below this Polymarket liquidity (USD) never get tracked as new
-// bettable matches - keep in sync with sportsService's own display/bet gate.
-const MIN_LIQUIDITY_USD = parseFloat(process.env.SPORTS_MIN_LIQUIDITY_USD || '500');
-// A scheduled/live match whose kickoff is this many days in the past and still
-// hasn't resolved on Polymarket (illiquid market, stalled resolution, ...) is
-// cancelled and its pending bets refunded, rather than left bettable forever.
-const STALE_UNRESOLVED_DAYS = parseFloat(process.env.SPORTS_STALE_UNRESOLVED_DAYS || '3');
-// Each pending match costs one sequential Gamma API request to check. A large
-// backlog (e.g. after months of unresolved matches piling up) can take far
-// longer to scan than RESOLUTION_CHECK_INTERVAL_MS, causing runs to overlap
-// and Gamma requests to queue up and time out. Capping the batch size lets the
-// backlog drain gradually instead of compounding into a full outage.
+const MIN_LIQUIDITY_USD = Number.parseFloat(process.env.SPORTS_MIN_LIQUIDITY_USD || '500');
+const STALE_UNRESOLVED_DAYS = Number.parseFloat(process.env.SPORTS_STALE_UNRESOLVED_DAYS || '3');
 const MAX_RESOLUTIONS_PER_CYCLE = 30;
+
+// Strict thresholds for market resolution: a valid winning outcome must settle
+// near 1.00 (>= 0.95) and every losing outcome near 0.00 (<= 0.05). Anything
+// else (e.g., 50/50 cancelled market) voids the match and refunds all bets.
+export const RESOLUTION_WIN_THRESHOLD = 0.95;
+export const RESOLUTION_LOSE_THRESHOLD = 0.05;
+
+export type ResolutionDecision =
+  | { kind: 'winner'; winner: SportsOutcome; winningPrice: number }
+  | { kind: 'void'; reason: string };
+
+export function determineStrictResolution(
+  outcomes: Array<{ key: SportsOutcome; price: number }>
+): ResolutionDecision {
+  if (outcomes.length < 2) {
+    return { kind: 'void', reason: 'insufficient_outcomes' };
+  }
+
+  for (const o of outcomes) {
+    if (!Number.isFinite(o.price)) {
+      return { kind: 'void', reason: 'non_finite_outcome_price' };
+    }
+  }
+
+  const winners = outcomes.filter((o) => o.price >= RESOLUTION_WIN_THRESHOLD);
+  if (winners.length !== 1) {
+    return {
+      kind: 'void',
+      reason: `ambiguous_or_cancelled_resolution (winners=${winners.length}, prices=${outcomes.map((o) => `${o.key}:${o.price}`).join(',')})`,
+    };
+  }
+
+  const winner = winners[0];
+  const losers = outcomes.filter((o) => o.key !== winner.key);
+  const allLosersSettled = losers.every((o) => o.price <= RESOLUTION_LOSE_THRESHOLD);
+
+  if (!allLosersSettled) {
+    return {
+      kind: 'void',
+      reason: `non_zero_losing_outcome (prices=${outcomes.map((o) => `${o.key}:${o.price}`).join(',')})`,
+    };
+  }
+
+  return { kind: 'winner', winner: winner.key, winningPrice: winner.price };
+}
 
 interface GammaMarket {
   id: string;
@@ -71,8 +101,6 @@ interface GammaEvent {
   id: string;
   slug: string;
   title: string;
-  // `startDate`/`endDate` mark when the market itself opened/closes for trading,
-  // not kickoff - the actual game time is this top-level `startTime` field.
   startDate: string;
   startTime: string;
   closed: boolean;
@@ -95,7 +123,6 @@ interface ExtractedMatch {
   away: OutcomePrice;
 }
 
-// Gamma API encodes these list fields as JSON-stringified arrays rather than native arrays.
 function parseJsonArrayField(value: string | string[]): string[] {
   if (Array.isArray(value)) return value;
   try {
@@ -114,22 +141,12 @@ function getYesPriceAndToken(market: GammaMarket): OutcomePrice | null {
   const yesIndex = outcomes.findIndex((o) => o.toLowerCase() === 'yes');
   if (yesIndex === -1 || !prices[yesIndex] || !tokenIds[yesIndex]) return null;
 
-  return { price: parseFloat(prices[yesIndex]), tokenId: tokenIds[yesIndex] };
+  return { price: Number.parseFloat(prices[yesIndex]), tokenId: tokenIds[yesIndex] };
 }
 
-/**
- * Soccer matches are modelled on Polymarket as one event containing 3 binary
- * (Yes/No) sub-markets - one per outcome (home win / draw / away win), each
- * distinguished by `groupItemTitle`. This heuristic isolates that shape from the
- * tournament-wide prop markets (e.g. "will Spain win the World Cup") that share
- * the same tag. Confirm/adjust against the live API if match events aren't found.
- */
 function extractThreeOutcomeMatch(event: GammaEvent): ExtractedMatch | null {
   if (event.markets.length !== 3) return null;
 
-  // Full-time match-winner events are titled exactly "Team A vs. Team B" - variant
-  // markets for the same fixture (halftime, exact score, props, ...) append a suffix
-  // after a dash, so require the whole title to be just the two team names.
   const vsMatch = event.title.match(/^(.+?)\s+(?:vs\.?|v\.?)\s+(.+)$/i);
   if (!vsMatch || event.title.includes(' - ')) return null;
 
@@ -163,18 +180,7 @@ function extractThreeOutcomeMatch(event: GammaEvent): ExtractedMatch | null {
   return { homeTeam, awayTeam, home: homePrice, draw: drawPrice, away: awayPrice };
 }
 
-/**
- * Two-outcome sports (tennis, basketball, baseball, ...) model the match winner
- * as a single market with two outcomes (team/player names), rather than separate
- * Yes/No sub-markets. That moneyline market is reliably the one with no
- * `groupItemTitle` - every prop/spread/totals sub-market on the same event has one
- * (e.g. "Set 1 Winner", "Match O/U 21.5"), the overall match winner doesn't.
- */
 function extractTwoOutcomeMatch(event: GammaEvent): ExtractedMatch | null {
-  // Requires a real "Player/Team A vs Player/Team B" title, same as the soccer
-  // path - otherwise generic binary Yes/No prop markets on the same tag (e.g.
-  // "will Ronaldo join a new club?") get misread as a fixture between two teams
-  // literally named "Yes" and "No".
   if (!/^(.+?)\s+(?:vs\.?|v\.?)\s+(.+)$/i.test(event.title) || event.title.includes(' - ')) {
     return null;
   }
@@ -195,9 +201,9 @@ function extractTwoOutcomeMatch(event: GammaEvent): ExtractedMatch | null {
   return {
     homeTeam: outcomes[0],
     awayTeam: outcomes[1],
-    home: { price: parseFloat(prices[0]), tokenId: tokenIds[0] },
+    home: { price: Number.parseFloat(prices[0]), tokenId: tokenIds[0] },
     draw: null,
-    away: { price: parseFloat(prices[1]), tokenId: tokenIds[1] },
+    away: { price: Number.parseFloat(prices[1]), tokenId: tokenIds[1] },
   };
 }
 
@@ -283,13 +289,12 @@ class PolymarketSyncService {
             if (!match) continue;
 
             const existing = await SportsMatch.findOne({ where: { polymarketEventId: event.id } });
-            const liquidity = event.liquidity ?? 0;
+            const liquidity =
+              event.liquidity !== undefined && Number.isFinite(event.liquidity)
+                ? event.liquidity
+                : null;
 
-            // Don't start tracking new markets that are already too illiquid to
-            // offer real odds on; matches already tracked keep syncing (their
-            // liquidity is still refreshed below) so they can drop out of the
-            // bettable list via sportsService's own liquidity gate.
-            if (!existing && liquidity < MIN_LIQUIDITY_USD) continue;
+            if (!existing && (liquidity === null || liquidity < MIN_LIQUIDITY_USD)) continue;
 
             const { homeFlag, awayFlag } = getTeamFlags(event);
             const kickoff = new Date(event.startTime);
@@ -313,8 +318,6 @@ class PolymarketSyncService {
             };
 
             if (existing) {
-              // Self-heal matches wrongly flipped to "live" by the earlier startTime bug
-              // (it used the market's creation date instead of actual kickoff time).
               const statusFix =
                 existing.status === 'live' && kickoff > new Date()
                   ? { status: 'scheduled' as const }
@@ -323,7 +326,7 @@ class PolymarketSyncService {
             } else {
               await SportsMatch.create({
                 polymarketEventId: event.id,
-                status: 'scheduled',
+                status: kickoff <= new Date() ? 'live' : 'scheduled',
                 ...attrs,
               });
               logger.info('[PolymarketSync] New match tracked', {
@@ -348,13 +351,24 @@ class PolymarketSyncService {
   }
 
   public async checkResolutions(): Promise<void> {
+    const now = new Date();
+
+    // Promptly transition any scheduled matches whose kickoff has passed to `live`
+    await SportsMatch.update(
+      { status: 'live' },
+      {
+        where: {
+          status: 'scheduled',
+          startTime: { [Op.lte]: now },
+        },
+      }
+    );
+
     const pendingMatches = await SportsMatch.findAll({
       where: {
         status: { [Op.in]: ['scheduled', 'live'] },
-        startTime: { [Op.lt]: new Date() },
+        startTime: { [Op.lt]: now },
       },
-      // Oldest kickoffs first: those are the ones most likely to be stale and
-      // eligible for cancellation, so prioritize draining them off the backlog.
       order: [['startTime', 'ASC']],
       limit: MAX_RESOLUTIONS_PER_CYCLE,
     });
@@ -373,7 +387,12 @@ class PolymarketSyncService {
           continue;
         }
 
-        if (event.liquidity !== undefined && event.liquidity !== parseFloat(String(match.liquidity))) {
+        if (
+          event.liquidity !== undefined &&
+          Number.isFinite(event.liquidity) &&
+          event.liquidity !==
+            (match.liquidity === null ? null : Number.parseFloat(String(match.liquidity)))
+        ) {
           await match.update({ liquidity: event.liquidity });
         }
 
@@ -393,27 +412,38 @@ class PolymarketSyncService {
             : extractThreeOutcomeMatch(event);
         if (!extracted) continue;
 
-        const outcomes: Array<{ key: 'home' | 'draw' | 'away'; price: number }> = [
+        const outcomes: Array<{ key: SportsOutcome; price: number }> = [
           { key: 'home', price: extracted.home.price },
           { key: 'away', price: extracted.away.price },
         ];
         if (extracted.draw) {
           outcomes.push({ key: 'draw', price: extracted.draw.price });
         }
-        const winner = outcomes.reduce((a, b) => (b.price > a.price ? b : a));
 
-        await match.update({
-          status: 'finished',
-          winningOutcome: winner.key,
-          resolvedAt: new Date(),
-        });
+        const decision = determineStrictResolution(outcomes);
+
+        if (decision.kind === 'void') {
+          logger.warn(
+            '[PolymarketSync] Voiding match due to non-decisive/cancelled market resolution',
+            {
+              matchId: match.id,
+              reason: decision.reason,
+            }
+          );
+          await sportsService.voidMatch(match.id);
+          await polymarketOddsService.syncSubscriptions();
+          continue;
+        }
+
+        // Atomic match update + bet settlement inside a single SQL transaction
+        await sportsService.settleMatch(match.id, decision.winner);
 
         logger.info('[PolymarketSync] Match resolved', {
           matchId: match.id,
-          winningOutcome: winner.key,
+          winningOutcome: decision.winner,
+          winningPrice: decision.winningPrice,
         });
 
-        await sportsService.settleMatch(match.id, winner.key);
         await polymarketOddsService.syncSubscriptions();
       } catch (error) {
         logger.error('[PolymarketSync] Error resolving match', { error, matchId: match.id });
@@ -422,7 +452,6 @@ class PolymarketSyncService {
   }
 
   private async cancelStaleMatch(match: SportsMatch, reason: string): Promise<void> {
-    await match.update({ status: 'cancelled', resolvedAt: new Date() });
     await sportsService.voidMatch(match.id);
     await polymarketOddsService.syncSubscriptions();
 
@@ -446,8 +475,6 @@ class PolymarketSyncService {
     return Array.isArray(data) ? data : (data.events ?? []);
   }
 
-  // The Gamma API silently caps each response at 100 events regardless of the
-  // requested `limit`, so listing everything under a tag requires paging via `offset`.
   private async fetchEvents(
     params: Record<string, string | boolean>,
     tagSlug: string

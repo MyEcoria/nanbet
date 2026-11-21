@@ -55,7 +55,7 @@ export class Converter {
   constructor(chain: string) {
     this.chain = chain;
 
-    if (!(chain in UNIT_TICKER)) {
+    if (!Object.hasOwn(UNIT_TICKER, chain)) {
       throw Error(`${this.chain} rawToMega unit convert is not implemented`);
     }
 
@@ -68,10 +68,6 @@ export class Converter {
   }
 
   rawToMega(raw: number | string): string | number {
-    if (Number(raw) === 0) {
-      return 0;
-    }
-
     if (raw === undefined) {
       throw Error('The raw amount must be defined.');
     }
@@ -80,12 +76,24 @@ export class Converter {
       throw TypeError('The raw amount must be a string or a number.');
     }
 
+    if (typeof raw === 'number' && !Number.isFinite(raw)) {
+      throw Error('The raw amount is invalid.');
+    }
+
+    if (raw === 0 || raw === '0') {
+      return 0;
+    }
+
     let rawBig: Big;
 
     try {
       rawBig = new Big(raw);
     } catch (_error) {
       throw Error('The raw amount is invalid.');
+    }
+
+    if (rawBig.eq(0)) {
+      return 0;
     }
 
     if (rawBig.lt(0)) {
@@ -104,7 +112,7 @@ export class Converter {
   }
 
   megaToRaw(mega: number | string): string {
-    if (!(this.chain in UNIT_TICKER)) {
+    if (!Object.hasOwn(UNIT_TICKER, this.chain)) {
       throw Error(`${this.chain} megaToRaw unit convert is not implemented`);
     }
 
@@ -123,6 +131,10 @@ export class Converter {
 
     if (typeof mega !== 'string' && typeof mega !== 'number') {
       throw TypeError('The mega amount must be a string or a number.');
+    }
+
+    if (typeof mega === 'number' && !Number.isFinite(mega)) {
+      throw Error('The mega amount is invalid.');
     }
 
     let megaBig: Big;
@@ -145,6 +157,11 @@ export class Converter {
       throw Error('The mega amount is too large.');
     }
 
-    return megaBig.times(RAW_IN_MEGA).toString();
+    const rawBig = megaBig.times(RAW_IN_MEGA).round(0, Big.roundDown);
+    if (rawBig.lt(RAW_MIN_AMOUNT)) {
+      throw Error('The mega amount is too small.');
+    }
+
+    return rawBig.toFixed(0);
   }
 }

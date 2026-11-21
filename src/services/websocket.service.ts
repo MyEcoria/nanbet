@@ -1,7 +1,8 @@
 import ReconnectingWebSocket from 'reconnecting-websocket';
+import { UniqueConstraintError } from 'sequelize';
 import type { Server as SocketIOServer } from 'socket.io';
 import WS from 'ws';
-import { sequelize } from '../config/database';
+import { Deposit, sequelize } from '../config/database';
 import wallets from '../config/wallets';
 import { User } from '../models/User.model';
 import type {
@@ -9,6 +10,14 @@ import type {
   SubscriptionMessage,
   WebSocketConnection,
 } from '../types/websocket.types';
+import {
+  addBalance,
+  compareDecimal,
+  formatBalanceUpdate,
+  getBalanceField,
+  isSupportedCurrency,
+  toBig,
+} from '../utils/balance';
 import { logger } from '../utils/logger';
 import { sendFeeless } from '../utils/nanswap_wallet';
 
@@ -62,62 +71,99 @@ class WebSocketService {
         return;
       }
 
-      const walletConfig = wallets[ticker];
-      if (!walletConfig) {
+      if (!isSupportedCurrency(ticker)) {
         logger.error(`[${ticker}] Unknown wallet configuration`);
         return;
       }
+
+      if (!hash || typeof hash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(hash)) {
+        logger.warn(`[${ticker}] Ignoring confirmation with invalid tx hash`, { hash });
+        return;
+      }
+
+      const walletConfig = wallets[ticker];
 
       if (account === walletConfig.mainAccountHot) {
         logger.info(`[${ticker}] Deposit to hot wallet ignored`, { hash });
         return;
       }
 
-      logger.info(`[${ticker}] Processing deposit`, { amount, account });
+      logger.info(`[${ticker}] Processing deposit`, { amount, account, hash });
 
       const depositAddress = account.replace(/^[a-z]+_/, 'nan_');
+      const megaAmountRaw = walletConfig.converter.rawToMega(amount);
+      const megaAmountStr = toBig(megaAmountRaw).toFixed(10);
 
-      const user = await User.findOne({ where: { depositAddress } });
-
-      if (!user) {
-        logger.error(`[${ticker}] User not found for deposit`, { depositAddress });
+      if (compareDecimal(megaAmountStr, 0) <= 0) {
+        logger.warn(`[${ticker}] Ignoring zero/non-positive deposit`, { hash, amount });
         return;
       }
 
-      const megaAmount = walletConfig.converter.rawToMega(amount);
-      logger.info(`[${ticker}] Amount converted`, { megaAmount, ticker });
+      const balanceField = getBalanceField(ticker);
 
-      await sequelize.transaction(async (t) => {
-        const balanceField = `balance${ticker}` as keyof User;
-        const currentBalance = parseFloat(String(user[balanceField] ?? 0));
-        const newBalance = currentBalance + parseFloat(String(megaAmount));
+      // Idempotent credit: UNIQUE(ticker, txHash) + SELECT ... FOR UPDATE on user row
+      let creditedResult: { depositId: string; user: User } | null = null;
+      try {
+        creditedResult = await sequelize.transaction(async (t) => {
+          const user = await User.findOne({
+            where: { depositAddress },
+            transaction: t,
+            lock: t.LOCK.UPDATE,
+          });
 
-        await user.update({ [balanceField]: newBalance }, { transaction: t });
+          if (!user) {
+            logger.error(`[${ticker}] User not found for deposit`, { depositAddress, hash });
+            return null;
+          }
 
-        logger.info(`[${ticker}] User balance updated`, {
-          userId: user.id,
-          previousBalance: currentBalance,
-          newBalance,
+          const deposit = await Deposit.create(
+            {
+              userId: user.id,
+              ticker,
+              txHash: hash,
+              amountRaw: String(amount),
+              amountMega: megaAmountStr,
+              status: 'credited',
+            },
+            { transaction: t }
+          );
+
+          const previousBalance = String(user[balanceField] ?? '0');
+          const newBalance = addBalance(previousBalance, megaAmountStr);
+
+          await user.update({ [balanceField]: newBalance }, { transaction: t });
+
+          logger.info(`[${ticker}] User balance updated`, {
+            userId: user.id,
+            txHash: hash,
+            previousBalance,
+            newBalance,
+          });
+
+          return { depositId: deposit.id, user };
         });
-      });
+      } catch (err) {
+        if (err instanceof UniqueConstraintError) {
+          logger.info(`[${ticker}] Duplicate deposit confirmation ignored`, { hash, account });
+          return;
+        }
+        throw err;
+      }
 
+      if (!creditedResult) {
+        return;
+      }
+
+      const { depositId, user } = creditedResult;
       await user.reload();
 
       if (this.io) {
-        this.io.to(`user:${user.id}`).emit('balance:update', {
-          balanceXNO: parseFloat(String(user.balanceXNO)),
-          balanceBAN: parseFloat(String(user.balanceBAN)),
-          balanceXRO: parseFloat(String(user.balanceXRO)),
-          balanceANA: parseFloat(String(user.balanceANA)),
-          balanceXDG: parseFloat(String(user.balanceXDG)),
-          balanceNANUSD: parseFloat(String(user.balanceNANUSD)),
-          balanceNANBTC: parseFloat(String(user.balanceNANBTC)),
-        });
+        this.io.to(`user:${user.id}`).emit('balance:update', formatBalanceUpdate(user));
 
         this.io.to(`user:${user.id}`).emit('notification', {
           type: 'deposit',
-          message: `Deposit received: ${megaAmount} ${ticker}`,
-          amount: parseFloat(String(megaAmount)),
+          message: `Deposit received: ${megaAmountRaw} ${ticker}`,
+          amount: Number(megaAmountStr),
           currency: ticker,
           timestamp: new Date().toISOString(),
         });
@@ -125,13 +171,34 @@ class WebSocketService {
         logger.info(`[${ticker}] Socket.IO notifications sent to user ${user.id}`);
       }
 
-      logger.info(`[${ticker}] Sending funds to hot wallet`, { amount });
-      const blockHash = await sendFeeless(ticker, account, walletConfig.mainAccountHot, amount);
+      logger.info(`[${ticker}] Sending funds to hot wallet`, { amount, hash });
+      try {
+        const blockHash = await sendFeeless(
+          ticker,
+          account,
+          walletConfig.mainAccountHot,
+          amount,
+          `sweep-${ticker}-${hash}`
+        );
 
-      if (blockHash) {
-        logger.info(`[${ticker}] Funds sent to hot wallet`, { blockHash });
-      } else {
-        logger.error(`[${ticker}] Failed to send funds to hot wallet`);
+        await Deposit.update(
+          {
+            status: 'swept',
+            sweepTxHash: blockHash,
+            sweptAt: new Date(),
+          },
+          { where: { id: depositId } }
+        );
+
+        logger.info(`[${ticker}] Funds sent to hot wallet`, { blockHash, hash });
+      } catch (sweepError) {
+        // Funds remain safely recorded in `deposits` (status='credited');
+        // the sweeper will transfer the on-chain balance later WITHOUT re-crediting the user.
+        logger.error(`[${ticker}] Failed to sweep deposit to hot wallet (will retry via sweeper)`, {
+          hash,
+          depositId,
+          error: sweepError instanceof Error ? sweepError.message : String(sweepError),
+        });
       }
     } catch (error) {
       logger.error(`[${ticker}] Error processing deposit`, { error });

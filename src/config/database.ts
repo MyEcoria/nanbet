@@ -1,6 +1,7 @@
 import { Sequelize } from 'sequelize';
 import { CrashBet, initCrashBetModel } from '../models/CrashBet.model';
 import { CrashGame, initCrashGameModel } from '../models/CrashGame.model';
+import { Deposit, initDepositModel } from '../models/Deposit.model';
 import { initLoginHistoryModel, LoginHistory } from '../models/LoginHistory.model';
 import { initMaintenanceModel, Maintenance } from '../models/Maintenance.model';
 import { initSportsBetModel, SportsBet } from '../models/SportsBet.model';
@@ -9,11 +10,25 @@ import { initUserModel, User } from '../models/User.model';
 import { initWithdrawalModel, Withdrawal } from '../models/Withdrawal.model';
 import { logger } from '../utils/logger';
 
-const DB_HOST = process.env.DB_HOST || 'localhost';
-const DB_PORT = parseInt(process.env.DB_PORT || '3306', 10);
-const DB_NAME = process.env.DB_NAME || 'nanbet';
-const DB_USER = process.env.DB_USER || 'nanbet';
-const DB_PASSWORD = process.env.DB_PASSWORD || 'nanbet';
+function requireDbEnv(name: string, defaultValue?: string): string {
+  const value = process.env[name];
+  if (value !== undefined && value !== '') {
+    return value;
+  }
+  if (defaultValue !== undefined) {
+    return defaultValue;
+  }
+  if (process.env.NODE_ENV === 'test') {
+    return '';
+  }
+  throw new Error(`Missing required database environment variable: ${name}`);
+}
+
+const DB_HOST = requireDbEnv('DB_HOST', 'localhost');
+const DB_PORT = Number.parseInt(requireDbEnv('DB_PORT', '3306'), 10);
+const DB_NAME = requireDbEnv('DB_NAME', 'nanbet');
+const DB_USER = requireDbEnv('DB_USER', 'nanbet');
+const DB_PASSWORD = requireDbEnv('DB_PASSWORD');
 
 const sequelize = new Sequelize({
   dialect: 'mysql',
@@ -36,6 +51,7 @@ const sequelize = new Sequelize({
 });
 
 initUserModel(sequelize);
+initDepositModel(sequelize);
 initLoginHistoryModel(sequelize);
 initCrashGameModel(sequelize);
 initCrashBetModel(sequelize);
@@ -43,6 +59,16 @@ initWithdrawalModel(sequelize);
 initMaintenanceModel(sequelize);
 initSportsMatchModel(sequelize);
 initSportsBetModel(sequelize);
+
+User.hasMany(Deposit, {
+  foreignKey: 'userId',
+  as: 'deposits',
+});
+
+Deposit.belongsTo(User, {
+  foreignKey: 'userId',
+  as: 'user',
+});
 
 User.hasMany(LoginHistory, {
   foreignKey: 'userId',
@@ -107,6 +133,7 @@ SportsBet.belongsTo(User, {
 export {
   sequelize,
   User,
+  Deposit,
   LoginHistory,
   CrashGame,
   CrashBet,

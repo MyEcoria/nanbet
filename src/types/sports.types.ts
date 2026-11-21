@@ -21,7 +21,7 @@ export interface SportsMatchAttributes {
   homeOdds: number;
   drawOdds: number | null;
   awayOdds: number;
-  liquidity: number;
+  liquidity: number | null;
   winningOutcome: SportsOutcome | null;
   resolvedAt: Date | null;
   lastSyncedAt: Date;
@@ -49,9 +49,9 @@ export interface SportsBetAttributes {
   matchId: string;
   outcome: SportsOutcome;
   currency: string;
-  amount: number;
+  amount: number | string;
   odds: number;
-  potentialPayout: number;
+  potentialPayout: number | string;
   status: SportsBetStatus;
   placedAt: Date;
   settledAt: Date | null;

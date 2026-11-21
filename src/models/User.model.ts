@@ -1,17 +1,17 @@
 import { DataTypes, Model, type Sequelize } from 'sequelize';
-import type { UserAttributes, UserCreationAttributes } from '../types/models.types';
+import type { DecimalValue, UserAttributes, UserCreationAttributes } from '../types/models.types';
 
 export class User extends Model<UserAttributes, UserCreationAttributes> {
   declare id: string;
   declare address: string;
   declare depositAddress: string;
-  declare balanceXNO: number;
-  declare balanceBAN: number;
-  declare balanceXRO: number;
-  declare balanceANA: number;
-  declare balanceXDG: number;
-  declare balanceNANUSD: number;
-  declare balanceNANBTC: number;
+  declare balanceXNO: DecimalValue;
+  declare balanceBAN: DecimalValue;
+  declare balanceXRO: DecimalValue;
+  declare balanceANA: DecimalValue;
+  declare balanceXDG: DecimalValue;
+  declare balanceNANUSD: DecimalValue;
+  declare balanceNANBTC: DecimalValue;
   declare nanchatGroupMember: boolean;
   declare wheelSpunAt: Date | null;
   declare createdAt: Date;

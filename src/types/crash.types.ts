@@ -40,6 +40,7 @@ export interface InterServerEvents {
 export interface SocketData {
   userId: string;
   sessionId: string;
+  expiresAt: number;
 }
 
 export interface GameStateData {

@@ -1,5 +1,6 @@
 import { DataTypes, Model, type Sequelize } from 'sequelize';
 import type { LoginHistoryAttributes, LoginHistoryCreationAttributes } from '../types/models.types';
+import type { User } from './User.model';
 
 export class LoginHistory extends Model<LoginHistoryAttributes, LoginHistoryCreationAttributes> {
   declare id: string;
@@ -11,7 +12,9 @@ export class LoginHistory extends Model<LoginHistoryAttributes, LoginHistoryCrea
   declare message: string;
   declare isAuthenticated: boolean;
   declare authToken: string | null;
+  declare authTokenHash: string | null;
   declare expiresAt: Date;
+  declare user?: User;
 }
 
 export const initLoginHistoryModel = (sequelize: Sequelize): typeof LoginHistory => {
@@ -67,7 +70,13 @@ export const initLoginHistoryModel = (sequelize: Sequelize): typeof LoginHistory
       authToken: {
         type: DataTypes.STRING,
         allowNull: true,
-        comment: 'JWT or auth token after successful authentication',
+        comment: 'Deprecated legacy column (kept null; SHA-256 hash stored in authTokenHash)',
+      },
+      authTokenHash: {
+        type: DataTypes.STRING(64),
+        allowNull: true,
+        unique: true,
+        comment: 'SHA-256 hash of the opaque authentication token',
       },
       expiresAt: {
         type: DataTypes.DATE,
@@ -79,6 +88,21 @@ export const initLoginHistoryModel = (sequelize: Sequelize): typeof LoginHistory
       sequelize,
       tableName: 'login_history',
       timestamps: false,
+      indexes: [
+        {
+          name: 'login_history_auth_token_hash_unique',
+          fields: ['authTokenHash'],
+          unique: true,
+        },
+        {
+          name: 'login_history_message_idx',
+          fields: ['message'],
+        },
+        {
+          name: 'login_history_expires_at_idx',
+          fields: ['expiresAt'],
+        },
+      ],
     }
   );
 

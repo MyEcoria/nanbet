@@ -6,13 +6,14 @@ import {
 } from '../controllers/withdrawal.controller';
 import { verifyToken } from '../middlewares/auth.middleware';
 import { checkMaintenance } from '../middlewares/maintenance.middleware';
+import { withdrawalRateLimiter } from '../middlewares/rate-limit.middleware';
 
 const router = Router();
 
 router.use(verifyToken);
 
-// Apply maintenance check only to create withdrawal
-router.post('/', checkMaintenance, createWithdrawal);
+// Apply rate limiting and maintenance check to withdrawal creation
+router.post('/', withdrawalRateLimiter, checkMaintenance, createWithdrawal);
 
 // Allow viewing withdrawals even during maintenance
 router.get('/', getWithdrawals);

@@ -7,9 +7,9 @@ export class SportsBet extends Model<SportsBetAttributes, SportsBetCreationAttri
   declare matchId: string;
   declare outcome: 'home' | 'draw' | 'away';
   declare currency: string;
-  declare amount: number;
+  declare amount: number | string;
   declare odds: number;
-  declare potentialPayout: number;
+  declare potentialPayout: number | string;
   declare status: 'pending' | 'won' | 'lost' | 'void';
   declare placedAt: Date;
   declare settledAt: Date | null;
